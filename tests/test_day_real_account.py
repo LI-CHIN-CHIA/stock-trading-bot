@@ -260,6 +260,22 @@ def test_no_long_and_short_on_same_code():
     assert len(orders) == 1
 
 
+def test_short_rule_modes():
+    f = d.short_restricted_by
+    assert f(51.0, 0.0, 50.0, "all") and not f(49.0, 0.0, 50.0, "all")      # 11/23 起：任何股票低於前收都不行
+    assert not f(51.0, 0.0, 50.0, "drop") and f(51.0, -0.05, 50.0, "drop")   # 11/20 版：只限前日跌 ≥3.5%
+    assert not f(51.0, -0.05, 50.0, "off")
+    assert f(None, None, 50.0, "all")                                        # 查不到前收 → 保守
+
+
+def test_paper_short_also_respects_rule(monkeypatch):
+    monkeypatch.setattr(d, "SHORT_RESTRICT_MODE", "all")
+    monkeypatch.setattr(d, "_prev_day", lambda code: (51.0, 0.0))
+    t = d.DayTrader(real=False)
+    assert t._paper_short("2337", 50.0, {}) is False
+    assert "SHORT_2337" not in t._state["holdings"]
+
+
 def test_real_short_respects_fsc_price_limit(monkeypatch):
     monkeypatch.setattr(d, "_prev_day", lambda code: (51.0, -0.05))   # 前日跌 5%，先賣價 50 < 前收 51
     t, orders = _real(Q)

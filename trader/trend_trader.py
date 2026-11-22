@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytz
 
+from trader import day_trader as _dt
 from trader.day_trader import (TRADING_USER_ID, WATCH_STOCKS, _COMMISSION_RATE, _MIN_FEE, _STT_RATE)
 
 logger = logging.getLogger(__name__)
@@ -51,12 +52,28 @@ def parse_quote(q) -> dict | None:
     out = {"open": f(g(q, "openPrice")), "last": f(g(q, "lastPrice") or g(q, "closePrice")),
            "bid": f(g(bids[0], "price")) if bids else None,
            "ask": f(g(asks[0], "price")) if asks else None,
-           "value": f(g(total, "tradeValue")) or 0.0}
+           "value": f(g(total, "tradeValue")) or 0.0,
+           "prev": f(g(q, "previousClose") or g(q, "referencePrice"))}
     return out if out["open"] and out["last"] else None
 
 
-def pick(quotes: dict[str, dict], mkt_min: float = TREND_MKT_MIN, n: int = TREND_MAX_POS):
-    """回傳 (大盤平均漲跌, 方向 +1/-1/0, 選出的 [(code, quote)])。純函式，方便測試。"""
+def short_ok(code: str, q: dict) -> bool:
+    """限空令：放空價（買一）不得低於前收；報價沒前收就查日線。"""
+    price = q["bid"] or q["last"]
+    prev = q.get("prev")
+    if prev is None and _dt.SHORT_RESTRICT_MODE != "off":
+        pd_ = _dt._prev_day(code)
+        prev, chg = pd_ if pd_ else (None, None)
+        return not _dt.short_restricted_by(prev, chg, price)
+    if _dt.SHORT_RESTRICT_MODE == "drop":
+        pd_ = _dt._prev_day(code)
+        return not _dt.short_restricted_by(prev, pd_[1] if pd_ else None, price)
+    return not _dt.short_restricted_by(prev, None, price)
+
+
+def pick(quotes: dict[str, dict], mkt_min: float = TREND_MKT_MIN, n: int = TREND_MAX_POS,
+         can_short=short_ok):
+    """回傳 (大盤平均漲跌, 方向 +1/-1/0, 選出的 [(code, quote)])。放空只挑限空令允許的。"""
     moves = {c: q["last"] / q["open"] - 1 for c, q in quotes.items()}
     if not moves:
         return 0.0, 0, []
@@ -65,6 +82,8 @@ def pick(quotes: dict[str, dict], mkt_min: float = TREND_MKT_MIN, n: int = TREND
         return mkt, 0, []
     d = 1 if mkt > 0 else -1
     same = [(c, quotes[c]) for c, m in moves.items() if m * d > 0]
+    if d < 0:
+        same = [(c, q) for c, q in same if can_short(c, q)]
     same.sort(key=lambda x: x[1]["value"], reverse=True)
     return mkt, d, same[:n]
 
@@ -194,6 +213,9 @@ class TrendTrader:
                 if d == 0:
                     logger.info(f"[Trend] 09:30 股票池平均 {mkt*100:+.2f}%（{len(quotes)} 檔），"
                                 f"未達 ±{TREND_MKT_MIN:.0%}，今日不進場")
+                elif d < 0 and not chosen:
+                    logger.info(f"[Trend] 09:30 股票池平均 {mkt*100:+.2f}% 該放空，但全部低於前收，"
+                                f"限空令（{_dt.SHORT_RESTRICT_MODE}）下不能放空，今日不進場")
                 for code, q in chosen:
                     self._enter(code, q, d, mkt)
                 self._state["scanned"] = True

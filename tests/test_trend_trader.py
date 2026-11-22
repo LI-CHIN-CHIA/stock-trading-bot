@@ -7,9 +7,9 @@ import pytest
 import trader.trend_trader as tt
 
 
-def Q(o, last, bid=None, ask=None, value=1e9):
+def Q(o, last, bid=None, ask=None, value=1e9, prev=1.0):
     return {"openPrice": o, "lastPrice": last, "bids": [{"price": bid or last}], "asks": [{"price": ask or last}],
-            "total": {"tradeValue": value}}
+            "total": {"tradeValue": value}, "previousClose": prev}   # 預設前收很低 → 不受限空令影響
 
 
 def test_pick_needs_market_move():
@@ -22,6 +22,22 @@ def test_pick_down_market_shorts_same_direction_by_value():
           "C": tt.parse_quote(Q(100, 101, value=1e10))}
     mkt, d, chosen = tt.pick(qs, n=5)
     assert d == -1 and [c for c, _ in chosen] == ["B", "A"]       # C 逆向不選；成交值大的優先
+
+
+def test_short_skips_stocks_below_prev_close(monkeypatch):
+    monkeypatch.setattr(tt._dt, "SHORT_RESTRICT_MODE", "all")
+    qs = {"A": tt.parse_quote(Q(100, 97, value=9e8, prev=99)),      # 買一 97 < 前收 99 → 限空令不能空
+          "B": tt.parse_quote(Q(100, 98, value=5e8, prev=95))}      # 98 ≥ 95 → 可以空
+    mkt, d, chosen = tt.pick(qs, n=5)
+    assert d == -1 and [c for c, _ in chosen] == ["B"]
+    monkeypatch.setattr(tt._dt, "SHORT_RESTRICT_MODE", "off")
+    assert [c for c, _ in tt.pick(qs, n=5)[2]] == ["A", "B"]
+
+
+def test_long_not_affected_by_short_rule(monkeypatch):
+    monkeypatch.setattr(tt._dt, "SHORT_RESTRICT_MODE", "all")
+    qs = {"A": tt.parse_quote(Q(100, 103, prev=200))}
+    assert [c for c, _ in tt.pick(qs)[2]] == ["A"]
 
 
 @pytest.fixture

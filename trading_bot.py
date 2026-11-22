@@ -660,6 +660,21 @@ def main():
         misfire_grace_time=3600,
     )
 
+    # 每 30 分鐘（每天 07:00~22:30，含週末）— 金管會/證交所公告追蹤（限空令等規則變動）
+    def job_reg_watch():
+        try:
+            from utils.reg_watch import check
+            check()
+        except Exception as e:
+            logger.warning(f"公告追蹤失敗: {e}")
+
+    scheduler.add_job(
+        job_reg_watch,
+        CronTrigger(minute="0,30", hour="7-22", timezone=TZ),
+        id="reg_watch", name="法規公告追蹤",
+        max_instances=1, coalesce=True, misfire_grace_time=GRACE,
+    )
+
     # 13:32 — 每日結算報告（收盤後立即 Telegram 戰報）
     scheduler.add_job(
         job_daily_summary,
