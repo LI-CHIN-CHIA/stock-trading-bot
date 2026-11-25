@@ -534,26 +534,46 @@ def main():
     real_model = getattr(day_bot, "_model", None)
     if real_model is not None:
         real_day_bot._model = real_model           # 共用同一個當沖模型，避免重複載入
-    if DAY_REAL_TRADING or not paper:
-        if bot.login(for_day_trading=DAY_REAL_TRADING):
-            logger.info("✅ 富邦登入成功（啟動時）")
-            if DAY_REAL_TRADING:
-                real_day_bot.set_real_trading(
-                    place_order_fn    = bot._place_order,
-                    check_filled_fn   = bot._check_filled,
-                    cancel_order_fn   = lambda code, order_no: bot._cancel_order(order_no, code),
-                    inventories_fn    = lambda: bot._call_with_relogin(
-                        lambda: bot.sdk.accounting.inventories(bot.account)),
-                    unrealized_fn     = lambda: bot._call_with_relogin(
-                        lambda: bot.sdk.accounting.unrealized_gains_and_loses(bot.account)),
-                    daytrade_info_fn  = lambda code: bot._call_with_relogin(
-                        lambda: bot.sdk.stock.daytrade_and_stock_info(bot.account, code)),
-                    quote_fn          = bot.live_quote,
-                    candles_fn        = bot.live_candles,
-                )
-                trend_bot.set_quote_fn(bot.live_quote)
-        else:
-            logger.error("❌ 富邦登入失敗，真實當沖不會下單")
+    _wired = {"done": False}
+
+    def ensure_fubon(source: str = "排程") -> bool:
+        """登入富邦並把下單/即時報價接到各策略。
+        啟動時登入可能失敗（例如週末券商維護），所以盤前每隔幾分鐘重試；
+        其他地方（開盤掃描、session 過期）重新登入後也會在這裡補接上。"""
+        if not (DAY_REAL_TRADING or not paper):
+            return False
+        if bot.sdk is None:
+            if not bot.login(for_day_trading=DAY_REAL_TRADING):
+                logger.error(f"❌ 富邦登入失敗（{source}），真實當沖/順勢當沖暫不可用，稍後重試")
+                return False
+            logger.info(f"✅ 富邦登入成功（{source}）")
+        if _wired["done"]:
+            return True
+        if DAY_REAL_TRADING:
+            real_day_bot.set_real_trading(
+                place_order_fn    = bot._place_order,
+                check_filled_fn   = bot._check_filled,
+                cancel_order_fn   = lambda code, order_no: bot._cancel_order(order_no, code),
+                inventories_fn    = lambda: bot._call_with_relogin(
+                    lambda: bot.sdk.accounting.inventories(bot.account)),
+                unrealized_fn     = lambda: bot._call_with_relogin(
+                    lambda: bot.sdk.accounting.unrealized_gains_and_loses(bot.account)),
+                daytrade_info_fn  = lambda code: bot._call_with_relogin(
+                    lambda: bot.sdk.stock.daytrade_and_stock_info(bot.account, code)),
+                quote_fn          = bot.live_quote,
+                candles_fn        = bot.live_candles,
+            )
+        trend_bot.set_quote_fn(bot.live_quote)
+        _wired["done"] = True
+        logger.info(f"🔌 富邦已接上真實當沖與順勢當沖（{source}）")
+        try:
+            from utils.bot_status import report_status as _rs
+            _rs(bot, real_day_bot)
+        except Exception:
+            pass
+        return True
+
+    ensure_fubon("啟動時")
     from utils.bot_status import report_status
     report_status(bot, real_day_bot)
 
@@ -573,6 +593,22 @@ def main():
         ),
         id="day_trader", name="當沖盯盤",
         max_instances=1, coalesce=True, misfire_grace_time=30,
+    )
+
+    # 盤前與盤中前段：確認富邦已登入並接上（啟動時登入失敗也能自動補上）
+    def job_ensure_fubon():
+        if not is_trading_day():
+            return
+        try:
+            ensure_fubon("盤前檢查")
+        except Exception as e:
+            logger.error(f"富邦登入檢查失敗: {e}", exc_info=True)
+
+    scheduler.add_job(
+        job_ensure_fubon,
+        CronTrigger(minute="*/5", hour="8,9", day_of_week="mon-fri", timezone=TZ),
+        id="ensure_fubon", name="富邦登入檢查",
+        max_instances=1, coalesce=True, misfire_grace_time=GRACE,
     )
 
     scheduler.add_job(

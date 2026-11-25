@@ -26,7 +26,11 @@ TWSE_NEWS_PAGE = "https://www.twse.com.tw/zh/about/news/news/list.html"
 
 KEYWORDS = ("放空", "禁空", "限空", "融券", "借券", "當沖", "平盤", "漲跌幅", "穩定措施", "穩市",
             "交易制度", "保證金", "認售權證", "撮合", "暫停交易", "熔斷")
-_MAX_SEEN = 500
+# 個股層級的例行公告（某檔可融資融券、某 ETF 掛牌、某公司暫停交易…）不是規則變動 → 不通知
+EXCLUDE = ("得為融資融券", "恢復融資融券", "停止融資融券", "暫停融資融券", "掛牌上市", "募集發行",
+           "財務報告", "公司代號", "證券代號", "存託憑證(")
+MAX_AGE_DAYS = 14         # 只通知最近兩週發布的
+_MAX_SEEN = 5000          # 證交所新聞清單一次回傳 >1000 則，存的 id 要比這多，否則舊的會被當成新的重發
 
 
 def _dir() -> Path:
@@ -73,7 +77,25 @@ def parse_twse(js: dict) -> list[dict]:
 
 
 def relevant(title: str) -> bool:
-    return any(k in title for k in KEYWORDS)
+    return any(k in title for k in KEYWORDS) and not any(x in title for x in EXCLUDE)
+
+
+def item_date(it: dict):
+    """'Sat, 21 Nov 2026 00:00:00 GMT' 或民國 '115年11月20日' → date；解析不了回 None。"""
+    d = it.get("date") or ""
+    m = re.search(r"(\d{2,3})年(\d{1,2})月(\d{1,2})日", d)
+    try:
+        if m:
+            return datetime(int(m.group(1)) + 1911, int(m.group(2)), int(m.group(3))).date()
+        return datetime.strptime(d[5:16], "%d %b %Y").date()
+    except Exception:
+        return None
+
+
+def recent(it: dict, today=None) -> bool:
+    d = item_date(it)
+    today = today or datetime.now(TZ).date()
+    return d is None or (today - d).days <= MAX_AGE_DAYS
 
 
 def _fetch() -> list[dict]:
@@ -97,14 +119,13 @@ def check(items: list[dict] | None = None, notify=None) -> list[dict]:
     items = _fetch() if items is None else items
     if not items:
         return []
-    seen = _load("reg_watch_seen.json", None)
-    first_run = seen is None
-    seen_list = list(seen or [])
+    raw = _load("reg_watch_seen.json", None)
+    # 舊格式（list，上限 500 會重發舊公告）→ 這次只記錄不通知，之後用新格式
+    bootstrap = not isinstance(raw, dict)
+    seen_list = list(raw.get("ids", [])) if isinstance(raw, dict) else []
     seen = set(seen_list)
     new = [it for it in items if it["id"] not in seen]
-    hits = [it for it in new if relevant(it["title"])]
-    if first_run:
-        hits = hits[:3]                      # 第一次啟動只通知最新幾則，避免洗版
+    hits = [] if bootstrap else [it for it in new if relevant(it["title"]) and recent(it)]
     if notify is None:
         from utils.telegram_notify import send
         notify = lambda m, k: send(m, key=k, cooldown=86400)
@@ -118,5 +139,5 @@ def check(items: list[dict] | None = None, notify=None) -> list[dict]:
         stamp = datetime.now(TZ).isoformat(timespec="seconds")
         log += [{**it, "seen_at": stamp} for it in hits]
         _dump("reg_watch_log.json", log[-_MAX_SEEN:])
-    _dump("reg_watch_seen.json", (seen_list + [it["id"] for it in new])[-_MAX_SEEN:])
+    _dump("reg_watch_seen.json", {"v": 2, "ids": (seen_list + [it["id"] for it in new])[-_MAX_SEEN:]})
     return hits
