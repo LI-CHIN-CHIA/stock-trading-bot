@@ -207,7 +207,8 @@ class TrendTrader:
 
         if not self._state["scanned"] and _ENTRY_AT <= hm < _ENTRY_UNTIL:
             quotes = self._quotes(sorted(WATCH_STOCKS))
-            mkt, d, chosen = pick(quotes)
+            # 取全部同方向候選（依成交值排序），買不起一張的跳過，補到 TREND_MAX_POS 檔為止
+            mkt, d, chosen = pick(quotes, n=len(quotes))
             with self._lock:
                 self._state["market_move"] = round(mkt, 5)
                 if d == 0:
@@ -217,6 +218,8 @@ class TrendTrader:
                     logger.info(f"[Trend] 09:30 股票池平均 {mkt*100:+.2f}% 該放空，但全部低於前收，"
                                 f"限空令（{_dt.SHORT_RESTRICT_MODE}）下不能放空，今日不進場")
                 for code, q in chosen:
+                    if len(self._state["holdings"]) >= TREND_MAX_POS:
+                        break
                     self._enter(code, q, d, mkt)
                 self._state["scanned"] = True
                 self._save()

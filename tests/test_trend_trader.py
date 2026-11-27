@@ -77,3 +77,13 @@ def test_short_round_trip_uses_bid_ask_and_fees(bot, monkeypatch):
     assert a["price"] == 95.0                                               # 回補用賣一價
     gross = 2000 * (96.9 - 95.0)
     assert 0 < a["pnl"] < gross
+
+
+def test_skips_unaffordable_and_fills_to_max(bot, monkeypatch):
+    monkeypatch.setattr(tt, "WATCH_STOCKS", {"BIG", "A", "B"})
+    monkeypatch.setattr(tt, "TREND_MAX_POS", 2)
+    book = {"BIG": Q(2000, 2050, value=1e11), "A": Q(100, 103, value=5e9), "B": Q(50, 51.5, value=1e9)}
+    bot.set_quote_fn(lambda c: book[c])
+    _at(monkeypatch, 9, 30); bot._state["date"] = "2026-11-23"
+    bot.run_cycle()
+    assert set(bot._state["holdings"]) == {"A", "B"}       # 2050 元一張 205 萬買不起 → 往下補
