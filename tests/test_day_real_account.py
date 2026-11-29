@@ -283,3 +283,71 @@ def test_real_short_respects_fsc_price_limit(monkeypatch):
     monkeypatch.setattr(d, "_prev_day", lambda code: (49.0, -0.05))   # 先賣價高於前收 → 允許
     t, orders = _real(Q)
     assert t._paper_short("2337", 50.0, {}) is True
+
+
+# ── 2026-11-30：部分成交追蹤、收盤後未平倉、隔日帶倉 ─────────────────────────
+
+def _sell_order(t, shares=2000, cost=100_000.0):
+    t._pending_sell_orders["S1"] = {"code": "2337", "side": "SELL", "shares": shares, "price": 50.0,
+                                    "cost": cost, "entry_price": 50.0, "reason": "停利",
+                                    "placed_at": __import__("time").time()}
+
+
+def test_partial_sell_cancel_fail_keeps_tracking(monkeypatch):
+    t, orders = _real(Q)
+    alerts = []
+    monkeypatch.setattr(t, "_alert", lambda m, key, cooldown=300: alerts.append(m))
+    fills = {"n": 1000}
+    t._check_filled_fn = lambda code, no: (fills["n"], 51.0)
+    t._cancel_order_fn = lambda code, no: False                  # 取消失敗
+    _sell_order(t)
+    t._confirm_pending_orders()
+    assert "S1" in t._pending_sell_orders                         # 剩餘 1000 股還在追蹤
+    assert t._pending_sell_orders["S1"]["booked"] == 1000 and "2337" not in t._state["holdings"]
+    assert any("取消失敗" in a for a in alerts) and not any("已重新排入" in a for a in alerts)
+    cash1 = t._state["cash"]
+    fills["n"] = 2000                                             # 原委託後來全部成交
+    t._confirm_pending_orders()
+    assert "S1" not in t._pending_sell_orders and "2337" not in t._state["holdings"]
+    assert t._state["cash"] - cash1 == pytest.approx(1000 * 51.0 - max(20, round(51000 * d._COMMISSION_RATE))
+                                                     - round(51000 * d._STT_RATE))   # 只入帳新增的 1000 股
+
+
+def test_partial_sell_requeues_after_cancel_confirmed(monkeypatch):
+    t, orders = _real(Q)
+    monkeypatch.setattr(t, "_alert", lambda m, key, cooldown=300: None)
+    t._check_filled_fn = lambda code, no: (1000, 51.0)
+    t._cancel_order_fn = lambda code, no: True
+    _sell_order(t)
+    t._confirm_pending_orders()
+    assert t._pending_sell_orders["S1"]["cancel_sent"] and "2337" not in t._state["holdings"]
+    t._confirm_pending_orders()                                   # 沒有新成交 + 已取消 → 剩餘放回重賣
+    h = t._state["holdings"]["2337"]
+    assert "S1" not in t._pending_sell_orders and h["shares"] == 1000 and h["force_exit"]
+    assert h["cost"] == pytest.approx(50_000.0)
+
+
+def test_after_close_alerts_open_real_positions(monkeypatch):
+    t, _ = _real(Q)
+    alerts = []
+    monkeypatch.setattr(t, "_alert", lambda m, key, cooldown=300: alerts.append(m))
+    t._state["holdings"]["2337"] = {"shares": 1000, "entry_price": 50.0, "is_real": True, "cost": 50_000}
+    t._after_close_check()
+    assert alerts and "2337" in alerts[0] and "明天開盤自動賣出" in alerts[0]
+
+
+def test_new_day_carries_real_long_with_force_exit(monkeypatch):
+    sent = []
+    import utils.telegram_notify as tn
+    monkeypatch.setattr(tn, "send", lambda m, key=None, cooldown=0: sent.append(m))
+    t, _ = _real(Q)
+    t._state["date"] = "2000-01-01"
+    t._state["holdings"]["2337"] = {"shares": 1000, "entry_price": 50.0, "is_real": True, "cost": 50_000}
+    t._reset_if_new_day()
+    h = t._state["holdings"]["2337"]
+    assert h["force_exit"] and h["carried"] and "開盤自動賣出" in sent[0]
+    p = _bare(False)                                              # 紙上帳戶照舊清掉
+    p._state["date"] = "2000-01-01"
+    p._state["holdings"]["2337"] = {"shares": 1000, "entry_price": 50.0}
+    p._reset_if_new_day()
+    assert p._state["holdings"] == {}

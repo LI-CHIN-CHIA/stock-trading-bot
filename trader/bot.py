@@ -284,6 +284,12 @@ class TradingBot:
                 result = call()
             else:
                 logger.error("❌ 重新登入失敗")
+                try:
+                    from utils.telegram_notify import send
+                    send("🚨 <b>富邦 session 過期且重新登入失敗</b>\n查詢庫存/成交暫時失效，請確認券商系統",
+                         key="relogin_fail", cooldown=1800)
+                except Exception:
+                    pass
         return result
 
     def _on_filled(self, data) -> None:

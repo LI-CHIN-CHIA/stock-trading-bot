@@ -545,6 +545,15 @@ def main():
         if bot.sdk is None:
             if not bot.login(for_day_trading=DAY_REAL_TRADING):
                 logger.error(f"❌ 富邦登入失敗（{source}），真實當沖/順勢當沖暫不可用，稍後重試")
+                now = datetime.now(TZ)
+                if now.weekday() < 5 and (8, 30) <= (now.hour, now.minute) <= (13, 30):
+                    try:
+                        from utils.telegram_notify import send
+                        send(f"🚨 <b>富邦登入失敗</b>（{source}）\n真實當沖與順勢當沖暫停，"
+                             f"系統每 5 分鐘重試；若持續失敗請確認憑證/券商系統",
+                             key="fubon_login_fail", cooldown=1800)
+                    except Exception:
+                        pass
                 return False
             logger.info(f"✅ 富邦登入成功（{source}）")
         if _wired["done"]:

@@ -912,22 +912,32 @@ class DayTrader:
     def _reset_if_new_day(self):
         today = str(datetime.now(TZ).date())
         if self._state.get("date") != today:
-            # 若有未平倉部位，先告警再清除（#4：避免靜默吞掉昨日倉位）
             leftover = self._state.get("holdings", {})
+            # 真實帳戶：昨天沒平掉的現股多單還在券商庫存 → 帶到今天，開盤第一輪就賣出（不再無人監控）
+            carry = {k: dict(h, force_exit="昨日未平倉，開盤賣出", carried=True)
+                     for k, h in leftover.items()
+                     if self.real and h.get("is_real") and not k.startswith("SHORT_")}
             if leftover:
-                logger.warning(f"[DayTrader] ⚠️ 昨日有 {len(leftover)} 個未平倉部位被清除: {list(leftover)}")
+                logger.warning(f"[DayTrader] ⚠️ 昨日有 {len(leftover)} 個未平倉部位: {list(leftover)}"
+                               f"{'，真實多單帶到今天開盤賣出' if carry else ''}")
                 try:
                     from utils.telegram_notify import send
-                    send(f"⚠️ <b>當沖未平倉警告</b>\n昨日收盤後仍有 {len(leftover)} 筆持倉被清除:\n"
-                         + "\n".join(f"  {c}: {h['shares']}股 @{h['entry_price']:.2f}"
-                                     for c, h in leftover.items()),
-                         key=f"leftover:{today}", cooldown=0)
+                    lines = []
+                    for c, h in leftover.items():
+                        tag = ("→ 今天開盤自動賣出" if c in carry
+                               else "→ 空單未回補！請立即手動處理" if self.real and c.startswith("SHORT_")
+                               else "→ 紙上部位已清除")
+                        lines.append(f"  {c}: {h['shares']}股 @{h['entry_price']:.2f} {tag}")
+                    send(f"{'🚨' if self.real else '⚠️'} <b>當沖{'(真實)' if self.real else ''}未平倉</b>\n"
+                         f"昨日收盤後仍有 {len(leftover)} 筆持倉:\n" + "\n".join(lines),
+                         key=f"leftover:{'real' if self.real else 'paper'}:{today}", cooldown=0)
                 except Exception:
                     pass
             logger.info(f"[DayTrader] 新的一天（{today}），重置帳戶")
             closed_pnl = self._state.get("daily_pnl", 0.0)
             self._state = self._new_state()
             self._state["date"] = today
+            self._state["holdings"].update(carry)
             self._pending_buy_orders  = {}
             self._pending_sell_orders = {}
             self._pending_short_orders = {}
@@ -945,6 +955,34 @@ class DayTrader:
         if now.weekday() >= 5:
             return False
         return (9, 0) <= (now.hour, now.minute) <= (13, 30)
+
+    def _is_after_close(self) -> bool:
+        """收盤後到 14:30（當天）：真實帳戶還要確認委託、告警沒平掉的部位。"""
+        now = self._now_tw()
+        return now.weekday() < 5 and (13, 30) < (now.hour, now.minute) <= (14, 30)
+
+    def _after_close_check(self):
+        """真實帳戶收盤後：繼續確認委託成交，仍有持倉或委託就 Telegram 告警（每小時最多一次）。"""
+        if self._pending_buy_orders or self._pending_sell_orders or \
+                self._pending_short_orders or self._pending_cover_orders:
+            try:
+                self._confirm_pending_orders()
+            except Exception as e:
+                logger.warning(f"[DayTrader-真實] 收盤後確認委託失敗: {e}")
+        h = self._state.get("holdings", {})
+        pend = [o["code"] for d in (self._pending_buy_orders, self._pending_sell_orders,
+                                    self._pending_short_orders, self._pending_cover_orders) for o in d.values()]
+        if not h and not pend:
+            return
+        longs = [f"  {c}: {x['shares']}股（明天開盤自動賣出，可考慮盤後定價 13:40~14:30 手動賣）"
+                 for c, x in h.items() if not c.startswith("SHORT_")]
+        shorts = [f"  {x.get('code', c[6:])}: {x['shares']}股 空單未回補！今天必須手動買回，否則違約"
+                  for c, x in h.items() if c.startswith("SHORT_")]
+        logger.error(f"[DayTrader-真實] 🚨 收盤後仍有未平倉 持倉={list(h)} 委託={pend}")
+        self._alert("🚨 <b>收盤後真實帳戶仍有未平倉</b>\n" + "\n".join(shorts + longs)
+                    + (f"\n未結委託: {', '.join(pend)}" if pend else "")
+                    + "\n請到富邦 App 確認庫存與委託",
+                    key=f"after_close:{self._state.get('date')}", cooldown=3600)
 
     def _is_buy_window(self) -> bool:
         """09:05 ~ 12:30 均可買進（大量突破盤中隨時出現）。"""
@@ -1706,38 +1744,35 @@ class DayTrader:
             del self._pending_buy_orders[no]
 
         # ── 賣單確認 ──────────────────────────────────────────────────────────
+        # o["booked"]：這張委託已入帳的股數（_check_filled 回傳的是累計成交）。
+        # 部分成交時委託留在 pending 繼續追蹤，直到確定剩餘部分已取消才把剩餘股數放回持倉重賣；
+        # 取消失敗就一直留著追蹤，避免剩餘股數脫離監控、也避免重賣造成多賣。
         sell_done = []
         for order_no, o in list(self._pending_sell_orders.items()):
             filled, fill_price = self._check_filled_fn(o["code"], order_no)
             if filled == -2:
                 continue      # 查詢失敗：狀態不明，這輪不動作
-            if filled > 0:
+            booked = o.get("booked", 0)
+            if filled > booked:
+                new_sh = filled - booked
                 price = fill_price if fill_price > 0 else o["price"]
                 if fill_price > 0 and abs(fill_price - o["price"]) > 0.01:
                     logger.info(
                         f"[DayTrader] 📋 賣出滑價 {o['code']}  委託={o['price']:.2f} → 成交={fill_price:.2f}"
                         f"  差={fill_price - o['price']:+.2f}"
                     )
-                proceeds = filled * price
+                proceeds = new_sh * price
                 fee  = max(_MIN_FEE, round(proceeds * _COMMISSION_RATE))
                 stt  = round(proceeds * _STT_RATE)
                 net  = proceeds - fee - stt
-                remaining = max(o["shares"] - filled, 0)
-                # 部分成交：成本按比例分攤，剩餘股數放回持倉繼續賣
-                cost_part = o["cost"] * filled / o["shares"] if remaining else o["cost"]
+                cost_part = o["cost"] * new_sh / o["shares"]
                 pnl  = net - cost_part
-                # 剩餘股數：確定取消原單才放回重賣；取消失敗代表原單還掛著，重賣會多賣
-                requeue = bool(remaining) and (o.get("cancel_sent") or self._cancel(o, order_no))
+                remaining = max(o["shares"] - filled, 0)
                 with self._lock:
                     self._state["cash"]      += net
                     self._state["daily_pnl"] += pnl
-                    self._log_trade(o["code"], "SELL", filled, price, o["reason"], {}, is_real=True, pnl=pnl, order_no=order_no)
-                    if requeue:
-                        self._requeue_real_holding(o, shares=remaining, cost=o["cost"] - cost_part)
-                if remaining:
-                    logger.warning(f"[DayTrader] ⚠️ 賣單部分成交 {o['code']} {filled}/{o['shares']}股，剩餘 {remaining} 股續賣")
-                    self._alert(f"⚠️ <b>當沖賣單部分成交</b> {o['code']}  {filled}/{o['shares']}股\n"
-                                f"剩餘 {remaining} 股已重新排入賣出", key=f"sell_partial:{order_no}")
+                    self._log_trade(o["code"], "SELL", new_sh, price, o["reason"], {}, is_real=True, pnl=pnl, order_no=order_no)
+                o["booked"] = filled
                 try:
                     from utils.platform_signal import report_position as _rpos
                     _rpos(TRADING_USER_ID, o["code"], "LONG", remaining, o.get("entry_price", price),
@@ -1747,16 +1782,39 @@ class DayTrader:
                 emoji = "🟩" if pnl >= 0 else "🟥"
                 slip_str = (f"  滑價={fill_price - o['price']:+.2f}" if fill_price > 0 and abs(fill_price - o["price"]) > 0.01 else "")
                 logger.info(
-                    f"[DayTrader] {emoji} 賣出確認 {o['code']} {filled}股 @{price:.2f}{slip_str}"
+                    f"[DayTrader] {emoji} 賣出確認 {o['code']} {new_sh}股 @{price:.2f}{slip_str}"
                     f"  手續費={fee+stt:,.0f}  損益={pnl:+,.0f} TWD"
                 )
                 try:
                     from utils.telegram_notify import notify_sell
-                    notify_sell("當沖(真實)", o["code"], filled, price, pnl,
-                                f"{o['reason']}{slip_str}")
+                    notify_sell("當沖(真實)", o["code"], new_sh, price, pnl, f"{o['reason']}{slip_str}")
                 except Exception:
                     pass
+                if not remaining:
+                    sell_done.append(order_no)
+                    continue
+                # 部分成交：先送取消剩餘，下一輪確認沒有再成交才把剩餘股數放回持倉重賣
+                if not o.get("cancel_sent") and self._cancel(o, order_no):
+                    o["cancel_sent"] = True
+                logger.warning(f"[DayTrader] ⚠️ 賣單部分成交 {o['code']} {filled}/{o['shares']}股，剩餘 {remaining} 股"
+                               f"{'已送取消，下一輪確認後重賣' if o.get('cancel_sent') else '取消失敗，原委託持續追蹤'}")
+                self._alert(f"⚠️ <b>當沖賣單部分成交</b> {o['code']}  {filled}/{o['shares']}股\n"
+                            + (f"剩餘 {remaining} 股已送取消，確認後會重新賣出" if o.get("cancel_sent")
+                               else f"剩餘 {remaining} 股取消失敗，原委託仍掛著，系統持續追蹤並重試取消"),
+                            key=f"sell_partial:{order_no}")
+                continue
+            if booked > 0:
+                # 已部分成交、這輪沒有新成交：確定取消後才把剩餘股數放回持倉重賣
+                remaining = o["shares"] - booked
+                if not o.get("cancel_sent"):
+                    if self._cancel(o, order_no):
+                        o["cancel_sent"] = True
+                    continue
+                with self._lock:
+                    self._requeue_real_holding(o, shares=remaining, cost=o["cost"] * remaining / o["shares"])
+                logger.warning(f"[DayTrader] 🔁 {o['code']} 剩餘 {remaining} 股取消完成，放回持倉重賣")
                 sell_done.append(order_no)
+                continue
             elif filled == -1:
                 logger.warning(f"[DayTrader] ❌ 賣單被拒 {o['code']} {order_no}，重試")
                 try:
@@ -2494,7 +2552,14 @@ class DayTrader:
         with self._lock:
             self._reset_if_new_day()
             if not self._is_market_open():
-                return
+                after_close = self.real and self._is_after_close()
+                if not after_close:
+                    return
+        if not self._is_market_open():
+            self._after_close_check()
+            with self._lock:
+                self._save_state()
+            return
 
         # 網路 I/O（下載 K 棒）在鎖外執行；大量告警只由模擬帳戶發，避免重複推播
         if not self.real:
