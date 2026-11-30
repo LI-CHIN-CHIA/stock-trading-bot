@@ -75,6 +75,46 @@ def get_symbol(code: str) -> str:
     return f"{code}.TWO" if code in OTC_SYMBOLS else f"{code}.TW"
 
 
+class _MarketDataLimiter:
+    """富邦行情 REST 呼叫的流量控制（官方未公開盤中行情上限；歷史行情為 60 次/分）。
+    token bucket：每分鐘 FUBON_MD_PER_MIN 次；低優先（模擬帳戶）在剩餘額度 < FUBON_MD_RESERVE 時讓出，
+    收到 429 / rate limit 錯誤後低優先暫停 60 秒，避免影響真實帳戶與順勢當沖。"""
+
+    def __init__(self, per_min: float, reserve: float):
+        self.rate = per_min / 60.0
+        self.cap = float(per_min)
+        self.reserve = float(reserve)
+        self.tokens = float(per_min)
+        self.ts = time.monotonic()
+        self.low_block_until = 0.0
+        self.denied = 0
+        self._lock = threading.Lock()
+
+    def acquire(self, low_priority: bool = False) -> bool:
+        with self._lock:
+            now = time.monotonic()
+            self.tokens = min(self.cap, self.tokens + (now - self.ts) * self.rate)
+            self.ts = now
+            need = 1.0 + (self.reserve if low_priority else 0.0)
+            if (low_priority and now < self.low_block_until) or self.tokens < need:
+                self.denied += 1
+                return False
+            self.tokens -= 1.0
+            return True
+
+    def on_error(self, e: Exception) -> None:
+        msg = str(e).lower()
+        if "429" in msg or "rate" in msg or "too many" in msg or "限流" in msg or "頻率" in msg:
+            with self._lock:
+                self.low_block_until = time.monotonic() + 60
+                self.tokens = 0.0
+            logger.warning(f"⚠️ 富邦行情被限流，模擬帳戶暫停即時行情 60 秒: {e}")
+
+
+MD_LIMITER = _MarketDataLimiter(float(os.getenv("FUBON_MD_PER_MIN", "180")),
+                                float(os.getenv("FUBON_MD_RESERVE", "40")))
+
+
 class TradingBot:
     """
     Main trading bot. Call run_cycle() once per trading day.
@@ -1196,23 +1236,26 @@ class TradingBot:
         now = datetime.now(_TZ).time()
         return dtime(9, 0) <= now <= dtime(13, 30) or dtime(13, 40) <= now <= dtime(14, 30)
 
-    def live_quote(self, code: str):
-        """富邦即時報價（dict：lastPrice/closePrice/bids/asks…）；未登入或失敗回傳 None。"""
-        if self.sdk is None:
+    def live_quote(self, code: str, low_priority: bool = False):
+        """富邦即時報價（dict：lastPrice/closePrice/bids/asks…）；未登入、被限流或失敗回傳 None。"""
+        if self.sdk is None or not MD_LIMITER.acquire(low_priority):
             return None
         try:
             return self.sdk.marketdata.rest_client.stock.intraday.quote(symbol=code)
         except Exception as e:
+            MD_LIMITER.on_error(e)
             logger.warning(f"富邦即時報價失敗 {code}: {e}")
             return None
 
-    def live_candles(self, code: str):
-        """富邦即時 1 分 K（當日）；未登入或失敗回傳 None。"""
-        if self.sdk is None:
+    def live_candles(self, code: str, low_priority: bool = False):
+        """富邦即時 1 分 K（當日）；未登入、被限流或失敗回傳 None。
+        low_priority=True（模擬帳戶）：保留額度給真實帳戶與順勢當沖，被限流時先讓出。"""
+        if self.sdk is None or not MD_LIMITER.acquire(low_priority):
             return None
         try:
             return self.sdk.marketdata.rest_client.stock.intraday.candles(symbol=code, timeframe="1")
         except Exception as e:
+            MD_LIMITER.on_error(e)
             logger.warning(f"富邦即時K線失敗 {code}: {e}")
             return None
 

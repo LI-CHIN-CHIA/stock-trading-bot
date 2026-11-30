@@ -573,8 +573,9 @@ def main():
                 candles_fn        = bot.live_candles,
             )
         trend_bot.set_quote_fn(bot.live_quote)
+        day_bot.set_live_bars(lambda code: bot.live_candles(code, low_priority=True))
         _wired["done"] = True
-        logger.info(f"🔌 富邦已接上真實當沖與順勢當沖（{source}）")
+        logger.info(f"🔌 富邦已接上真實當沖、順勢當沖與模擬即時K（{source}）")
         try:
             from utils.bot_status import report_status as _rs
             _rs(bot, real_day_bot)

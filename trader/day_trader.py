@@ -113,6 +113,9 @@ DAY_REAL_MAX_DEVIATION = float(os.getenv("DAY_REAL_MAX_DEVIATION", "0.015"))
 DAY_SHORT_OPEN_ORDER_TYPE = os.getenv("DAY_SHORT_OPEN_ORDER_TYPE", "DayTrade")
 # 真實帳戶的進場訊號用富邦即時 1 分 K 計算（yfinance 只用來篩流動性）
 DAY_REAL_LIVE_BARS = os.getenv("DAY_REAL_LIVE_BARS", "true").lower() == "true"
+# 模擬帳戶（主模擬＋影子）也用富邦即時 1 分 K：yfinance 延遲 10~20 分，紙上成交價不可信
+# 富邦未登入時退回 yfinance；登入但某檔拿不到即時 K → 與真實帳戶一樣不進場
+DAY_PAPER_LIVE_BARS = os.getenv("DAY_PAPER_LIVE_BARS", "true").lower() == "true"
 # 金管會限空令：低於前一營業日收盤價先賣（現股當沖）若沒買回，不能改成融券/借券賣出 → 會違約，
 # 所以遇到受限情況直接不放空（真實與紙上都一樣，紙上績效才代表實盤做得到）。
 #   SHORT_RESTRICT_MODE=all  ：2026-11-23 起「全面平盤下禁空」— 所有股票低於前收都不放空（預設）
@@ -370,6 +373,24 @@ def _fetch_intraday(code: str) -> pd.DataFrame | None:
     except Exception as e:
         logger.debug(f"[DayTrader] {code} 資料擷取失敗: {e}")
         return None
+
+
+_live_cache: dict = {}                # code -> (ts, df)；富邦即時 K，真實與模擬共用（省行情額度）
+_live_lock  = threading.Lock()
+_LIVE_TTL   = 30                      # 秒
+
+
+def _live_bars_cached(fn, code: str) -> pd.DataFrame | None:
+    now = time.time()
+    with _live_lock:
+        hit = _live_cache.get(code)
+    if hit and now - hit[0] < _LIVE_TTL:
+        return None if hit[1] is None else hit[1].copy()
+    df = _candles_df(fn(code))
+    with _live_lock:
+        # 被限流/失敗（None）只快取 5 秒，避免整整 30 秒拿不到
+        _live_cache[code] = (now if df is not None else now - _LIVE_TTL + 5, df)
+    return None if df is None else df.copy()
 
 
 _user_config_cache: dict = {
@@ -651,6 +672,19 @@ class DayTrader:
         logger.info(f"[DayTrader-真實] 富邦下單已接上（DAY_REAL_TRADING={DAY_REAL_TRADING}），"
                     f"單筆額度/最大持倉/開關由 App 設定")
 
+    def set_live_bars(self, candles_fn):
+        """模擬帳戶接上富邦即時 1 分 K（只讀行情，不下單）。"""
+        if self.real:
+            raise RuntimeError("真實帳戶請用 set_real_trading")
+        self._candles_fn = candles_fn
+        logger.info(f"[DayTrader] 模擬帳戶改用富邦即時 1 分 K（DAY_PAPER_LIVE_BARS={DAY_PAPER_LIVE_BARS}）")
+
+    def _live_on(self) -> bool:
+        """訊號/盯盤是否用富邦即時 K。"""
+        if self.real:
+            return DAY_REAL_LIVE_BARS
+        return DAY_PAPER_LIVE_BARS and self._candles_fn is not None
+
     # ── 真實帳戶：App 設定與即時報價 ────────────────────────────────────────────
 
     def _real_ready(self) -> bool:
@@ -674,14 +708,14 @@ class DayTrader:
         if not self._candles_fn:
             return None
         try:
-            return _candles_df(self._candles_fn(code))
+            return _live_bars_cached(self._candles_fn, code)
         except Exception as e:
-            logger.warning(f"[DayTrader-真實] {code} 富邦即時K線失敗: {e}")
+            logger.warning(f"[DayTrader{'-真實' if self.real else ''}] {code} 富邦即時K線失敗: {e}")
             return None
 
     def _bars(self, code: str) -> pd.DataFrame | None:
-        """持倉監控用 K 線：真實帳戶優先富邦即時，模擬帳戶用 yfinance。"""
-        if self.real and DAY_REAL_LIVE_BARS:
+        """持倉監控用 K 線：優先富邦即時（模擬帳戶未接富邦時用 yfinance）。"""
+        if self._live_on():
             df = self._live_bars(code)
             if df is not None and not df.empty:
                 return df
@@ -696,6 +730,10 @@ class DayTrader:
         """盯盤用現價：真實帳戶用富邦即時價，模擬帳戶用 yfinance。"""
         if self.real:
             return self._live_quote(code)["last"]
+        if self._live_on():
+            df = self._live_bars(code)
+            if df is not None and not df.empty:
+                return float(df["Close"].iloc[-1])
         return _fast_price(code)
 
     # ── 10 秒背景盯盤 ─────────────────────────────────────────────────────────
@@ -1427,7 +1465,7 @@ class DayTrader:
         price_map: dict[str, float | None] = {}
         df_map:    dict[str, object]        = {}
         for code in long_codes | short_codes:
-            df = _fetch_intraday(code)
+            df = self._bars(code)
             df_map[code]    = df
             price_map[code] = float(df["Close"].iloc[-1]) if df is not None and not df.empty else None
 
@@ -2321,6 +2359,7 @@ class DayTrader:
         long_shadow  = []
         short_shadow = []
 
+        live_n = live_miss = 0
         for code in WATCH_STOCKS:
             holdings = self._state["holdings"]
             real_has = code in holdings or f"SHORT_{code}" in holdings
@@ -2351,11 +2390,13 @@ class DayTrader:
             if avg_vol < DAY_MIN_AVG_VOLUME:
                 continue     # 流動性篩選（yfinance 延遲不影響）
 
-            if self.real and DAY_REAL_LIVE_BARS:
-                # 真實帳戶：訊號改用富邦即時 1 分 K 重算；拿不到即時 K 就不做（絕不用延遲資料下真實單）
+            if self._live_on():
+                # 訊號改用富邦即時 1 分 K 重算；拿不到即時 K 就不做（真實絕不用延遲資料下單；模擬與真實一致）
                 live_df = self._live_bars(code)
                 live = _analyze_bars(live_df) if live_df is not None and len(live_df) >= 5 else {}
+                live_n += 1
                 if not live:
+                    live_miss += 1
                     continue
                 analysis  = live
                 avg_vol   = live.get("avg_volume", 0)
@@ -2400,6 +2441,9 @@ class DayTrader:
                                 and not analysis["above_vwap"]
                                 and analysis.get("vol_delta_signal") == "sell"):
                             short_shadow.append((code, eff_short, analysis))
+
+        if live_miss:
+            logger.info(f"[DayTrader{'-真實' if self.real else ''}] 富邦即時K {live_n} 檔中 {live_miss} 檔拿不到（限流/無資料），本輪略過")
 
         # ── 真實多方進場 ──────────────────────────────────────────────────────
         long_real.sort(key=lambda x: x[1], reverse=True)
